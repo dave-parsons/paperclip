@@ -1,0 +1,8 @@
+A	server/src/__tests__/security-audit-admission.test.ts
+A	server/src/middleware/security-audit-admission.ts
+M	server/src/routes/activity.ts
+M	server/src/routes/authz.ts
+M	server/src/services/agent-action-audit.ts
+M	server/src/services/authorization.ts
+A	server/src/services/sanitized-audit-evidence.ts
+A	server/src/services/security-audit-admission.ts

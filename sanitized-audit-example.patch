@@ -1,0 +1,553 @@
+diff --git a/server/src/__tests__/security-audit-admission.test.ts b/server/src/__tests__/security-audit-admission.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..11da8976a3923cc4736d3b6cb3451f9063233efb
+--- /dev/null
++++ b/server/src/__tests__/security-audit-admission.test.ts
+@@ -0,0 +1,111 @@
++import { activityRoutes } from "../routes/activity.js";
++import { randomUUID } from "node:crypto";
++import express from "express";
++import request from "supertest";
++import { eq } from "drizzle-orm";
++import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
++import { activityLog, agents, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants } from "@paperclipai/db";
++import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
++import { AUDIT_HOME, AUDIT_READER, AUDIT_TARGETS, auditReadTarget } from "../services/security-audit-admission.js";
++import { sanitizedAuditEvidence } from "../services/sanitized-audit-evidence.js";
++it("admits only exact approved GET paths", () => {
++  for (const target of AUDIT_TARGETS) {
++    expect(auditReadTarget("GET", `/companies/${target}/audit/agent-actions`)).toBe(target);
++    for (const method of ["HEAD", "POST", "PUT", "DELETE"]) expect(auditReadTarget(method, `/companies/${target}/audit/agent-actions`)).toBeNull();
++    expect(auditReadTarget("GET", `/companies/${target}/audit/agent-actions.csv`)).toBeNull();
++  }
++  expect(auditReadTarget("GET", `/companies/${randomUUID()}/audit/agent-actions`)).toBeNull();
++});
++it("excludes arbitrary content and honestly labels history", () => {
++  expect(sanitizedAuditEvidence("agent.permissions_updated", { before: { secret: "PRIVATE" }, after: {} })).toMatchObject({ before: null, after: null, completeness: "before_after_unavailable" });
++  const evidence = sanitizedAuditEvidence("agent.key_scope_updated", { before: { kind: "task_bridge", projectId: AUDIT_HOME, token: "PRIVATE" }, after: { kind: "standard", raw: "PRIVATE" }, changedTopLevelKeys: ["role", "PRIVATE", "role"], actorRole: "PRIVATE", outcome: "PRIVATE" });
++  expect(JSON.stringify(evidence)).not.toContain("PRIVATE");
++  expect(evidence.before?.kind).toBe("task_bridge"); expect(evidence.after?.kind).toBe("standard"); expect(evidence.changedFields).toEqual(["role"]);
++  expect(sanitizedAuditEvidence("company_member.permissions_updated", { grantCount: 2 }).completeness).toBe("incomplete_counts_only");
++  expect(sanitizedAuditEvidence("agent.updated", {}).completeness).toBe("before_after_unavailable");
++  expect(sanitizedAuditEvidence("company.administration_access", {}).evidenceKind).toBe("access_admission");
++});
++const support = await getEmbeddedPostgresTestSupport();
++(support.supported ? describe : describe.skip)("approved Security audit", () => {
++  let db: ReturnType<typeof createDb>;
++  let temp: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
++  beforeAll(async () => { temp = await startEmbeddedPostgresTestDatabase("security-audit-"); db = createDb(temp.connectionString); }, 20000);
++  afterAll(async () => temp?.cleanup());
++  afterEach(async () => { for (const table of [activityLog, principalPermissionGrants, companyMemberships, heartbeatRuns, issues, agents, companies]) await db.delete(table); });
++  async function fixture() {
++    await db.insert(companies).values([AUDIT_HOME, ...AUDIT_TARGETS].map((id, i) => ({ id, name: `Audit ${i}`, issuePrefix: `SA${i}` })));
++    await db.insert(agents).values({ id: AUDIT_READER, companyId: AUDIT_HOME, name: "Security", role: "engineer", status: "active", adapterType: "process", adapterConfig: {}, runtimeConfig: {} });
++    const [issue] = await db.insert(issues).values({ companyId: AUDIT_HOME, title: "Audit", status: "in_progress", priority: "medium" }).returning();
++    const [run] = await db.insert(heartbeatRuns).values({ companyId: AUDIT_HOME, agentId: AUDIT_READER, status: "running", contextSnapshot: { issueId: issue.id } }).returning();
++    await db.insert(companyMemberships).values([AUDIT_HOME, ...AUDIT_TARGETS].map(companyId => ({ companyId, principalType: "agent" as const, principalId: AUDIT_READER, status: "active" as const, membershipRole: "member" as const })));
++    await db.insert(principalPermissionGrants).values([AUDIT_HOME, ...AUDIT_TARGETS].map(companyId => ({ companyId, principalType: "agent" as const, principalId: AUDIT_READER, permissionKey: "audit:view_agent_actions" })));
++    const actor: Express.Request["actor"] = { type: "agent", agentId: AUDIT_READER, companyId: AUDIT_HOME, runId: run.id, source: "agent_jwt" };
++    const app = express(); app.use(express.json()); app.use((req, _res, next) => { req.actor = { ...actor }; next(); }); app.use("/api", activityRoutes(db));
++    app.use((error: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => res.status(error.status ?? 500).json({ error: error.message }));
++    const read = (target: string) => request(app).get(`/api/companies/${target}/audit/agent-actions`).set("X-Paperclip-Run-Id", run.id);
++    return { app, actor, issue, run, read };
++  }
++  it("reads both targets, filters/paginates, sanitizes, and audits each read", async () => {
++    const { app, run, issue } = await fixture();
++    for (const target of AUDIT_TARGETS) {
++      await db.insert(activityLog).values([1, 2].map(i => ({ companyId: target, actorType: "agent", actorId: AUDIT_READER, agentId: AUDIT_READER, action: "agent.updated", entityType: "agent", entityId: AUDIT_READER, details: { changedTopLevelKeys: ["title"], secret: "PRIVATE" }, createdAt: new Date(1700000000000 + i) })));
++      const response = await request(app).get(`/api/companies/${target}/audit/agent-actions?action=agent.updated&limit=1`).set("X-Paperclip-Run-Id", run.id);
++      expect(response.status, JSON.stringify(response.body)).toBe(200); expect(response.body.items).toHaveLength(1); expect(JSON.stringify(response.body)).not.toContain("PRIVATE"); expect(response.body.items[0].evidence.changedFields).toEqual(["title"]); expect(response.body.nextCursor).toBeTruthy();
++      const next = await request(app).get(`/api/companies/${target}/audit/agent-actions?action=agent.updated&limit=1&cursor=${encodeURIComponent(response.body.nextCursor)}`).set("X-Paperclip-Run-Id", run.id);
++      expect(next.status).toBe(200); expect(next.body.items[0].id).not.toBe(response.body.items[0].id);
++    }
++    const logs = await db.select().from(activityLog).where(eq(activityLog.action, "audit.metadata_read")); expect(logs).toHaveLength(4); expect(logs.every(l => l.runId === run.id && l.details?.sourceIssueId === issue.id && l.details?.outcome === "succeeded")).toBe(true);
++  });
++  it("revokes subsequent reads with an issued identity while preserving the home company", async () => {
++    const { read, run, issue } = await fixture();
++    for (const target of AUDIT_TARGETS) { expect((await read(target)).status).toBe(200); await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, target)); expect((await read(target)).status).toBe(403); }
++    expect((await read(AUDIT_HOME)).status).toBe(200);
++    const logs = await db.select().from(activityLog).where(eq(activityLog.action, "audit.metadata_read"));
++    const denied = logs.filter(log => log.details?.outcome === "denied");
++    expect(denied).toHaveLength(2);
++    expect(denied.every(log => log.runId === run.id && log.details?.sourceIssueId === issue.id)).toBe(true);
++    expect(logs.filter(log => log.details?.outcome === "succeeded")).toHaveLength(2);
++  });
++  it("denies foreign companies, export, writes, absent headers and stopped runs", async () => {
++    const { app, run, read } = await fixture(); expect((await read(randomUUID())).status).toBe(403);
++    expect((await request(app).get(`/api/companies/${AUDIT_TARGETS[0]}/audit/agent-actions.csv`).set("X-Paperclip-Run-Id", run.id)).status).toBe(403);
++    expect((await request(app).post(`/api/companies/${AUDIT_TARGETS[0]}/activity`).set("X-Paperclip-Run-Id", run.id).send({ actorType: "agent", actorId: AUDIT_READER, action: "forged", entityType: "company", entityId: AUDIT_TARGETS[0] })).status).toBe(403);
++    expect((await request(app).get(`/api/companies/${AUDIT_TARGETS[0]}/audit/agent-actions`)).status).toBe(403);
++    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id)); expect((await read(AUDIT_TARGETS[0])).status).toBe(403);
++  });
++  it("denies other readers, scoped keys, missing user intersection and inactive membership", async () => {
++    const { actor, read } = await fixture(); actor.agentId = randomUUID(); expect((await read(AUDIT_TARGETS[0])).status).toBe(403); actor.agentId = AUDIT_READER;
++    actor.keyScope = { kind: "task_bridge" } as any; expect((await read(AUDIT_TARGETS[0])).status).toBe(403); delete actor.keyScope;
++    actor.onBehalfOfUserId = "absent-user"; expect((await read(AUDIT_TARGETS[0])).status).toBe(403); delete actor.onBehalfOfUserId;
++    await db.update(companyMemberships).set({ status: "inactive" }).where(eq(companyMemberships.companyId, AUDIT_TARGETS[0])); expect((await read(AUDIT_TARGETS[0])).status).toBe(403);
++  });
++  it("keeps all-actor reads sanitized even when query parameters request raw values", async () => {
++    const { app, run } = await fixture();
++    const target = AUDIT_TARGETS[0];
++    await db.insert(activityLog).values({ companyId: target, actorType: "system", actorId: "system",
++      action: "company_member.permissions_updated", entityType: "company", entityId: target,
++      details: { grantCount: 2, body: "PRIVATE-RAW", adapterConfig: { token: "PRIVATE-TOKEN" } } });
++    const response = await request(app).get(`/api/companies/${target}/audit/agent-actions?actorScope=all&action=company_member.permissions_updated&metadataOnly=false&sanitizedEvidence=false`)
++      .set("X-Paperclip-Run-Id", run.id);
++    expect(response.status, JSON.stringify(response.body)).toBe(200);
++    expect(response.body.items).toHaveLength(1);
++    expect(response.body.items[0].details).toBeNull();
++    expect(response.body.items[0].entity).toEqual({ issue: null, comment: null, document: null, case: null });
++    expect(response.body.items[0].evidence.completeness).toBe("incomplete_counts_only");
++    expect(JSON.stringify(response.body)).not.toContain("PRIVATE");
++  });
++  it("denies mention-only turns, absent tasks, mismatched run headers and revoked home membership", async () => {
++    const { app, run, issue, read } = await fixture();
++    const target = AUDIT_TARGETS[0];
++    expect((await request(app).get(`/api/companies/${target}/audit/agent-actions`)
++      .set("X-Paperclip-Run-Id", randomUUID())).status).toBe(403);
++    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id, wakeReason: "issue_comment_mentioned" } }).where(eq(heartbeatRuns.id, run.id));
++    expect((await read(target)).status).toBe(403);
++    await db.update(heartbeatRuns).set({ contextSnapshot: {}, nativeIssueId: null, issueId: null }).where(eq(heartbeatRuns.id, run.id));
++    expect((await read(target)).status).toBe(403);
++    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: issue.id } }).where(eq(heartbeatRuns.id, run.id));
++    await db.update(companyMemberships).set({ status: "inactive" }).where(eq(companyMemberships.companyId, AUDIT_HOME));
++    expect((await read(target)).status).toBe(403);
++  });
++
++});
+diff --git a/server/src/middleware/security-audit-admission.ts b/server/src/middleware/security-audit-admission.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e5d885bc8a5a4d5102d8a7406bed0c00024e3d1
+--- /dev/null
++++ b/server/src/middleware/security-audit-admission.ts
+@@ -0,0 +1,55 @@
++import type { RequestHandler } from "express";
++import { and, eq } from "drizzle-orm";
++import { agents, companyMemberships, heartbeatRuns, issues, projects, type Db } from "@paperclipai/db";
++import { authorizationService } from "../services/authorization.js";
++import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
++import { AUDIT_HOME, AUDIT_READER, auditReadTarget, clearAuditAdmission, registerAuditAdmission, registerAuditAttempt } from "../services/security-audit-admission.js";
++
++// Stock uses these durable wake context fields for mention and question turns.
++// Classification only rejects; native agent/run/task/grant records admit.
++function isAgentCoordination(context: Record<string, unknown>) {
++  return context.wakeReason === "issue_comment_mentioned"
++    || (context.source === "issue.interaction.created"
++      && ["ask_user_questions", "request_confirmation"].includes(String(context.interactionKind)));
++}
++
++export function securityAuditAdmissionMiddleware(db: Db): RequestHandler {
++  const authorization = authorizationService(db);
++  return async (req, _res, next) => {
++    try {
++      const actor = req.actor;
++      clearAuditAdmission(actor);
++      const companyId = auditReadTarget(req.method, req.path);
++      if (!companyId || actor.type !== "agent" || actor.source !== "agent_jwt"
++        || actor.companyId !== AUDIT_HOME || actor.agentId !== AUDIT_READER
++        || !actor.runId || req.get("X-Paperclip-Run-Id") !== actor.runId
++        || (actor.keyScope != null && actor.keyScope.kind !== "standard")) { next(); return; }
++      const [agent] = await db.select().from(agents).where(and(eq(agents.id, AUDIT_READER), eq(agents.companyId, AUDIT_HOME)));
++      const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, actor.runId), eq(heartbeatRuns.agentId, AUDIT_READER), eq(heartbeatRuns.companyId, AUDIT_HOME)));
++      const [membership] = await db.select().from(companyMemberships).where(and(eq(companyMemberships.companyId, AUDIT_HOME), eq(companyMemberships.principalType, "agent"), eq(companyMemberships.principalId, AUDIT_READER), eq(companyMemberships.status, "active")));
++      if (!agent || ["paused", "terminated", "pending_approval"].includes(agent.status)
++        || !membership || run?.status !== "running" || isAgentCoordination(run.contextSnapshot ?? {})) { next(); return; }
++      const issueId = run.nativeIssueId ?? run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
++      if (!issueId) { next(); return; }
++      const [issue] = await db.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, AUDIT_HOME)));
++      const project = issue?.projectId ? (await db.select().from(projects).where(and(eq(projects.id, issue.projectId), eq(projects.companyId, AUDIT_HOME))))[0] : null;
++      if (!issue || resolveCoreTrustPreset({ companyId: AUDIT_HOME, agent,
++        project: project ? { companyId: project.companyId, executionWorkspacePolicy: project.executionWorkspacePolicy } : null,
++        issue: { companyId: issue.companyId, executionPolicy: issue.executionPolicy },
++        run: { companyId: run.companyId, executionPolicy: run.contextSnapshot?.executionPolicy } }).kind !== "standard") { next(); return; }
++      registerAuditAttempt(actor, { companyId, issueId });
++      // Both target membership and native audit permission are live checks, so
++      // removing either revokes subsequent reads with an already-issued JWT.
++      const grant = await authorization.decidePrincipalGrant({ companyId, principalType: "agent",
++        principalId: AUDIT_READER, action: "audit:view_agent_actions", permissionKey: "audit:view_agent_actions" });
++      if (!grant.allowed) { next(); return; }
++      if (actor.onBehalfOfUserId) {
++        const memberships = await db.select().from(companyMemberships).where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, actor.onBehalfOfUserId), eq(companyMemberships.status, "active")));
++        if (memberships.length === 0) { next(); return; }
++        actor.onBehalfOfMemberships = [...(actor.onBehalfOfMemberships ?? []).filter(m => m.companyId !== companyId), ...memberships];
++      }
++      registerAuditAdmission(actor, { companyId, issueId });
++      next();
++    } catch (error) { next(error); }
++  };
++}
+diff --git a/server/src/routes/activity.ts b/server/src/routes/activity.ts
+index d1642e02d436f26739d01adbfa17cbfa9b2ae4f0..cfc535d4771743c3d6e17ae1191e1503e9afb4c4 100644
+--- a/server/src/routes/activity.ts
++++ b/server/src/routes/activity.ts
+@@ -1,3 +1,5 @@
++import { securityAuditAdmissionMiddleware } from "../middleware/security-audit-admission.js";
++import { auditAdmission, auditAttempt } from "../services/security-audit-admission.js";
+ import { Router } from "express";
+ import { z } from "zod";
+ import type { Db } from "@paperclipai/db";
+@@ -130,6 +132,11 @@ export function activityRoutes(db: Db) {
+   const agentAudit = agentActionAuditService(db);
+ 
+   async function hasAgentAuditPermission(req: import("express").Request, companyId: string) {
++    if (req.actor.type === "agent") {
++      const decision = await access.decide({ actor: req.actor, action: "audit:view_agent_actions",
++        resource: { type: "company", companyId } });
++      return decision.allowed;
++    }
+     if (req.actor.type !== "board") return false;
+     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
+     return Boolean(
+@@ -139,7 +146,7 @@ export function activityRoutes(db: Db) {
+   }
+ 
+   async function assertAgentAuditPermission(req: import("express").Request, companyId: string) {
+-    assertBoard(req);
++    assertAuthenticated(req);
+     assertCompanyAccess(req, companyId);
+     if (await hasAgentAuditPermission(req, companyId)) return;
+     throw forbidden("Missing permission: audit:view_agent_actions");
+@@ -246,45 +253,88 @@ export function activityRoutes(db: Db) {
+     res.json(result);
+   });
+ 
+-  router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {
++  router.get("/companies/:companyId/audit/agent-actions", securityAuditAdmissionMiddleware(db), async (req, res) => {
+     const companyId = req.params.companyId as string;
+-    const parsedActorScope = agentActionAuditActorScopeSchema.safeParse(req.query.actorScope ?? "agents");
+-    if (!parsedActorScope.success) {
+-      throw badRequest("Invalid agent action audit query", parsedActorScope.error.issues);
+-    }
+-    if (parsedActorScope.data === "agents") {
+-      // Keep the legacy authorization-before-validation behavior for callers
+-      // that omit the new flag.
+-      await assertAgentAuditPermission(req, companyId);
+-    } else {
+-      assertCompanyAccess(req, companyId);
+-      if (!(await assertCompanyScopeReadAllowed(req, res, companyId))) return;
+-    }
++    try {
++      const parsedActorScope = agentActionAuditActorScopeSchema.safeParse(req.query.actorScope ?? "agents");
++      if (!parsedActorScope.success) {
++        throw badRequest("Invalid agent action audit query", parsedActorScope.error.issues);
++      }
++      // Preserve stock's basic same-company all-actor feed. Only native audit
++      // grants or the approved cross-company admission enter the agent audit path.
++      const agentAuditRead = req.actor.type === "agent"
++        && (Boolean(auditAdmission(req.actor, companyId)) || await hasAgentAuditPermission(req, companyId));
++      if (parsedActorScope.data === "agents" || agentAuditRead) {
++        // Keep the legacy authorization-before-validation behavior for callers
++        // that omit the new flag.
++        await assertAgentAuditPermission(req, companyId);
++      } else {
++        assertCompanyAccess(req, companyId);
++        if (!(await assertCompanyScopeReadAllowed(req, res, companyId))) return;
++      }
+ 
+-    const parsedQuery = agentActionAuditQuerySchema.safeParse(req.query);
+-    if (!parsedQuery.success) {
+-      throw badRequest("Invalid agent action audit query", parsedQuery.error.issues);
+-    }
+-    if (parsedQuery.data.actorScope === "agents") {
+-      const result = await agentAudit.list({ companyId, ...parsedQuery.data,
+-        caseReadCondition: await caseActivityReadSqlCondition(db, req.actor) });
+-      res.json({ ...result, accessTier: "full" });
+-      return;
+-    }
++      const parsedQuery = agentActionAuditQuerySchema.safeParse(req.query);
++      if (!parsedQuery.success) {
++        throw badRequest("Invalid agent action audit query", parsedQuery.error.issues);
++      }
++      if (agentAuditRead) {
++        // Native audit grants authorize metadata, never arbitrary activity payloads
++        // or enriched comment text. This option is internal, not client-controlled.
++        const admission = auditAdmission(req.actor, companyId);
++        const result = await agentAudit.list({ companyId, ...parsedQuery.data, metadataOnly: true, sanitizedEvidence: Boolean(admission), caseReadCondition: await caseActivityReadSqlCondition(db, req.actor) });
++        await logActivity(db, {
++          companyId,
++          actorType: "agent",
++          actorId: req.actor.agentId!,
++          agentId: req.actor.agentId!,
++          runId: req.actor.runId ?? null,
++          action: "audit.metadata_read",
++          entityType: "company",
++          entityId: companyId,
++          details: {
++            projection: admission ? "sanitized_audit_evidence_v1" : "metadata_only",
++            ...(admission ? { sourceIssueId: admission.issueId, outcome: "succeeded" } : {}),
++            limit: parsedQuery.data.limit,
++            actorScope: parsedQuery.data.actorScope,
++            filteredRunId: parsedQuery.data.runId ?? null,
++            itemCount: result.items.length,
++          },
++        });
++        res.json({ ...result, accessTier: "sanitized" });
++        return;
++      }
++      if (parsedQuery.data.actorScope === "agents") {
++        const result = await agentAudit.list({ companyId, ...parsedQuery.data, caseReadCondition: await caseActivityReadSqlCondition(db, req.actor) });
++        res.json({ ...result, accessTier: "full" });
++        return;
++      }
+ 
+-    const canViewAttribution = await hasAgentAuditPermission(req, companyId);
+-    if (!canViewAttribution && hasAttributionFilters(parsedQuery.data)) {
+-      throw forbidden("Audit filters require permission: audit:view_agent_actions");
++      const canViewAttribution = req.actor.type !== "agent" && await hasAgentAuditPermission(req, companyId);
++      if (!canViewAttribution && hasAttributionFilters(parsedQuery.data)) {
++        throw forbidden("Audit filters require permission: audit:view_agent_actions");
++      }
++      const result = await agentAudit.list({ companyId, ...parsedQuery.data, caseReadCondition: await caseActivityReadSqlCondition(db, req.actor) });
++      res.json({
++        ...(canViewAttribution ? result : stripAuditAttribution(result)),
++        accessTier: canViewAttribution ? "full" : "basic",
++      });
++    } catch (error) {
++      const attempt = auditAttempt(req.actor, companyId);
++      if (attempt) {
++        const status = typeof error === "object" && error !== null && "status" in error ? error.status : null;
++        await logActivity(db, {
++          companyId, actorType: "agent", actorId: req.actor.agentId!, agentId: req.actor.agentId!,
++          runId: req.actor.runId!, action: "audit.metadata_read", entityType: "company", entityId: companyId,
++          details: { projection: "sanitized_audit_evidence_v1", sourceIssueId: attempt.issueId,
++            outcome: status === 403 ? "denied" : "failed" },
++        });
++      }
++      throw error;
+     }
+-    const result = await agentAudit.list({ companyId, ...parsedQuery.data,
+-      caseReadCondition: await caseActivityReadSqlCondition(db, req.actor) });
+-    res.json({
+-      ...(canViewAttribution ? result : stripAuditAttribution(result)),
+-      accessTier: canViewAttribution ? "full" : "basic",
+-    });
+   });
+ 
+   router.get("/companies/:companyId/audit/agent-actions.csv", async (req, res) => {
++    assertBoard(req);
+     const companyId = req.params.companyId as string;
+     await assertAgentAuditPermission(req, companyId);
+     const parsedQuery = agentActionAuditQuerySchema.safeParse(req.query);
+diff --git a/server/src/routes/authz.ts b/server/src/routes/authz.ts
+index 444dfc7ed583f9ea7102cf783559efe0b7c1df18..9c591adf35e893bec256012fdfa65daf041fab50 100644
+--- a/server/src/routes/authz.ts
++++ b/server/src/routes/authz.ts
+@@ -1,3 +1,4 @@
++import { auditAdmission, auditReadTarget } from "../services/security-audit-admission.js";
+ import type { Request, Response } from "express";
+ import type { SecretBindingTargetType } from "@paperclipai/shared";
+ import { forbidden, HttpError, unauthorized } from "../errors.js";
+@@ -163,7 +164,8 @@ export function assertInstanceAdmin(req: Request) {
+ 
+ export function assertCompanyAccess(req: Request, companyId: string) {
+   assertAuthenticated(req);
+-  if (req.actor.type === "agent" && req.actor.companyId !== companyId) {
++  if (req.actor.type === "agent" && req.actor.companyId !== companyId
++    && !(auditReadTarget(req.method, req.path) === companyId && auditAdmission(req.actor, companyId))) {
+     throw forbidden("Agent key cannot access another company");
+   }
+   if (req.actor.type === "agent" && req.actor.onBehalfOfUserId?.trim()) {
+diff --git a/server/src/services/agent-action-audit.ts b/server/src/services/agent-action-audit.ts
+index e2dab4989b3cda015728bec202b4df99395261aa..60d432a24cf4dbcd78391e9d901151e13ce3179e 100644
+--- a/server/src/services/agent-action-audit.ts
++++ b/server/src/services/agent-action-audit.ts
+@@ -1,3 +1,4 @@
++import { sanitizedAuditEvidence } from "./sanitized-audit-evidence.js";
+ import { and, desc, eq, gte, inArray, isNotNull, isNull, lt, lte, or, sql, type SQL } from "drizzle-orm";
+ import { z } from "zod";
+ import type { Db } from "@paperclipai/db";
+@@ -22,6 +23,9 @@ export interface AgentActionAuditFilters {
+   cursor?: string;
+   limit: number;
+   caseReadCondition?: SQL<boolean>;
++  /** Internal agent projection; never accepted from HTTP query. */
++  metadataOnly?: boolean;
++  sanitizedEvidence?: boolean;
+ }
+ 
+ type CursorValue = { createdAt: string; id: string };
+@@ -97,7 +101,7 @@ export function agentActionAuditService(db: Db) {
+         agentId: activityLog.agentId,
+         runId: activityLog.runId,
+         responsibleUserId: effectiveResponsibleUserId,
+-        details: activityLog.details,
++        details: filters.metadataOnly && !filters.sanitizedEvidence ? sql<null>`null` : activityLog.details,
+         createdAt: activityLog.createdAt,
+         cursorCreatedAt: sql<string>`to_char(${activityLog.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`.as("cursor_created_at"),
+       }).from(caseAwareActivitySource(db, filters.companyId)).leftJoin(heartbeatRuns, and(
+@@ -106,6 +110,32 @@ export function agentActionAuditService(db: Db) {
+       )).where(and(...conditions)).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(filters.limit + 1);
+ 
+       const page = rows.slice(0, filters.limit);
++      if (filters.metadataOnly) {
++        // Stop before any comment/document enrichment. Approved evidence reads
++        // project mixed details through a strict allowlist; raw details stay null.
++        const last = page.at(-1);
++        return {
++          items: page.map((row) => ({
++            id: row.id,
++            companyId: row.companyId,
++            actorType: row.actorType,
++            actorId: row.actorId,
++            action: row.action,
++            entityType: row.entityType,
++            entityId: row.entityId,
++            agentId: row.agentId,
++            runId: row.runId,
++            responsibleUserId: filters.sanitizedEvidence ? null : row.responsibleUserId,
++            createdAt: row.createdAt,
++            details: null,
++            ...(filters.sanitizedEvidence ? { evidence: sanitizedAuditEvidence(row.action, row.details) } : {}),
++            entity: { issue: null, comment: null, document: null, case: null },
++          })),
++          nextCursor: rows.length > filters.limit && last
++            ? encodeCursor({ createdAt: last.cursorCreatedAt, id: last.id })
++            : null,
++        };
++      }
+       const caseEntityIds = [...new Set(page.filter((row) => row.entityType === "case").map((row) => row.entityId))];
+       // The page has already passed the retained-source case predicate above.
+       const caseRows = caseEntityIds.length === 0 ? [] : await db.select({
+diff --git a/server/src/services/authorization.ts b/server/src/services/authorization.ts
+index deee9cabd0571abb0ac3a1af23283a37b2fd92ef..06c14dd54fd9b327c72371d2d3d8214473738d07 100644
+--- a/server/src/services/authorization.ts
++++ b/server/src/services/authorization.ts
+@@ -1,3 +1,4 @@
++import { auditAdmission } from "./security-audit-admission.js";
+ import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+ import type { Db } from "@paperclipai/db";
+ import { withHumanDirectedWork } from "./human-directed-work.js";
+@@ -2259,6 +2260,11 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
+         explanation: "Agent authentication required.",
+       });
+     }
++    if (input.actor.companyId !== companyId && input.action === "audit:view_agent_actions"
++      && input.resource.type === "company" && auditAdmission(input.actor, companyId)) {
++      return decidePrincipalGrant({ companyId, principalType: "agent", principalId: actorAgentId,
++        action: input.action, permissionKey: "audit:view_agent_actions" });
++    }
+     if (input.actor.companyId !== companyId) {
+       return deny({
+         action: input.action,
+diff --git a/server/src/services/sanitized-audit-evidence.ts b/server/src/services/sanitized-audit-evidence.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4d23df809f7cd9c3884fe613c5c6625c1b44264
+--- /dev/null
++++ b/server/src/services/sanitized-audit-evidence.ts
+@@ -0,0 +1,71 @@
++import { AGENT_ROLES, COMPANY_MEMBERSHIP_ROLES, PERMISSION_KEYS } from "@paperclipai/shared";
++
++function record(value: unknown): Record<string, unknown> {
++  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
++}
++function id(value: unknown) {
++  return typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value : null;
++}
++function choice(value: unknown, choices: readonly string[]) {
++  return typeof value === "string" && choices.includes(value) ? value : null;
++}
++function scope(value: unknown) {
++  const source = record(value);
++  return {
++    kind: choice(source.kind, ["standard", "task_bridge", "skill_test"]),
++    accessMode: choice(source.accessMode, ["read_comment_only"]),
++    projectId: id(source.projectId),
++    issueId: id(source.issueId),
++    allowProjectReads: typeof source.allowProjectReads === "boolean" ? source.allowProjectReads : null,
++    allowProjectComments: typeof source.allowProjectComments === "boolean" ? source.allowProjectComments : null,
++    companyReadComment: typeof source.companyReadComment === "boolean" ? source.companyReadComment : null,
++  };
++}
++function grantState(value: unknown) {
++  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
++  const source = record(value);
++  const result = {
++    permissionKey: choice(source.permissionKey, PERMISSION_KEYS),
++    role: choice(source.role, [...AGENT_ROLES, ...COMPANY_MEMBERSHIP_ROLES]),
++    ...scope(value),
++  };
++  return Object.values(result).some(v => v !== null) ? result : null;
++}
++const SAFE_FIELDS = new Set([
++  "name", "title", "role", "reportsTo", "status", "adapterType", "adapterConfig", "runtimeConfig",
++  "permissions", "budgetMonthlyCents", "capabilities", "icon", "skills", "skillIds", "instructionsFilePath",
++  "canCreateAgents", "canCreateSkills", "canAssignTasks", "trustPreset", "permissionKey", "scope", "membershipRole",
++]);
++
++// Deliberately constructs a new object. No spread of source JSON, arbitrary
++// strings, configuration values, content enrichment, or credential IDs.
++// Null means unavailable; this function never reconstructs historical state.
++export function sanitizedAuditEvidence(action: string, value: unknown) {
++  const source = record(value);
++  const countOnly = action === "company_member.permissions_updated" && Number.isSafeInteger(source.grantCount)
++    && !source.before && !source.after;
++  const supportsBeforeAfter = ["agent.key_scope_updated", "company_member.permissions_updated", "agent.permissions_updated"].includes(action);
++  const before = supportsBeforeAfter ? grantState(source.before) : null;
++  const after = supportsBeforeAfter ? grantState(source.after) : null;
++  const changedFields = Array.isArray(source.changedTopLevelKeys)
++    ? [...new Set(source.changedTopLevelKeys.filter((v): v is string => typeof v === "string" && SAFE_FIELDS.has(v)))]
++    : null;
++  return {
++    evidenceKind: action === "company.administration_access" || action === "company.audit_access"
++      ? "access_admission" : action.startsWith("audit.") ? "audit_read"
++        : ["agent.updated", "agent.skills_synced", "agent.config_rolled_back", "agent.key_scope_updated",
++          "agent.permissions_updated", "agent.key_created", "agent.key_revoked", "company_member.permissions_updated"].includes(action)
++          ? "mutation" : "unavailable",
++    outcome: choice(source.outcome, ["allowed", "denied", "succeeded", "failed", "revoked"]),
++    originatingRole: choice(source.actorRole, AGENT_ROLES),
++    taskId: id(source.sourceIssueId) ?? id(source.issueId),
++    sourceId: id(source.sourceId),
++    revisionId: id(source.revisionId),
++    recoveryId: id(source.recoveryId),
++    changedFields,
++    before,
++    after,
++    completeness: countOnly ? "incomplete_counts_only" : before && after ? "recorded_allowlisted_fields_only" : "before_after_unavailable",
++    grantCount: countOnly ? source.grantCount as number : null,
++  };
++}
+diff --git a/server/src/services/security-audit-admission.ts b/server/src/services/security-audit-admission.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b7a58439c86d3e815b8969ba4a63dda072cdcfe
+--- /dev/null
++++ b/server/src/services/security-audit-admission.ts
+@@ -0,0 +1,39 @@
++import type { AuthorizationActor } from "./authorization.js";
++
++// Example identifiers only: replace with explicitly authorized policy values.
++// These constants bound eligibility; they never grant access without a current native grant.
++export const AUDIT_HOME = "00000000-0000-4000-8000-000000000001";
++export const AUDIT_READER = "00000000-0000-4000-8000-000000000002";
++export const AUDIT_TARGETS = [
++  "00000000-0000-4000-8000-000000000003",
++  "00000000-0000-4000-8000-000000000004",
++] as const;
++
++type AuditAdmission = { companyId: string; issueId: string };
++// Server-derived and request-local. Never accept this scope from JWT claims,
++// headers or request JSON, and never cache it across requests.
++const attempts = new WeakMap<object, AuditAdmission>();
++export function registerAuditAttempt(actor: AuthorizationActor, scope: AuditAdmission) {
++  attempts.set(actor, scope);
++}
++export function auditAttempt(actor: AuthorizationActor, companyId: string) {
++  const scope = attempts.get(actor);
++  return scope?.companyId === companyId ? scope : null;
++}
++const admissions = new WeakMap<object, AuditAdmission>();
++export function registerAuditAdmission(actor: AuthorizationActor, scope: AuditAdmission) {
++  admissions.set(actor, scope);
++}
++export function clearAuditAdmission(actor: AuthorizationActor) {
++  admissions.delete(actor);
++  attempts.delete(actor);
++}
++export function auditAdmission(actor: AuthorizationActor, companyId: string) {
++  const scope = admissions.get(actor);
++  return scope?.companyId === companyId ? scope : null;
++}
++export function auditReadTarget(method: string, path: string) {
++  if (method !== "GET") return null;
++  const match = /^\/companies\/([0-9a-f-]{36})\/audit\/agent-actions\/?$/.exec(path);
++  return match && AUDIT_TARGETS.some(id => id === match[1]) ? match[1] : null;
++}

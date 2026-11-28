@@ -1,0 +1,15 @@
+{
+  "base": "c0f132898d2a2677312d8c72096187b27a3d9a38",
+  "exampleTree": "a6f1164870867692c0a0a1153cae8674b34f80b0",
+  "patchSha256": "c4e5d9318fd8edf391c111e33607084334598e6a87705ee5480bbe5765de10af",
+  "focusedTests": {
+    "passed": 40,
+    "failed": 0,
+    "skipped": 0,
+    "files": 3,
+    "hookTimeoutMs": 90000,
+    "source": "example tree a6f1164870867692c0a0a1153cae8674b34f80b0",
+    "jsonSha256": "293a031ec7e6ab573f8475d2f85cb0af4fe2ae64eb3bc5eb211d4e6029a1e800",
+    "limits": "Local focused regression only; full build/exact-image CI and independent live acceptance remain open."
+  }
+}
